@@ -11,7 +11,7 @@ use editor::{
 use file_icons::FileIcons;
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
+    FocusHandle, Focusable, Font, GlobalElementId, ImageFilter, ImageSource, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
@@ -48,13 +48,17 @@ actions!(
         /// Fit the image to view.
         FitToView,
         /// Zoom to actual size (100%).
-        ZoomToActualSize
+        ZoomToActualSize,
+        /// Cycle the image filtering mode (Auto, Smooth, Pixelated).
+        CycleImageFilter
     ]
 );
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 20.0;
 const ZOOM_STEP: f32 = 1.1;
+// Matches the rounded percentage display (> 100%) and avoids float drift when zooming back to 100%.
+const AUTO_NEAREST_ZOOM_THRESHOLD: f32 = 1.005;
 const SCROLL_LINE_MULTIPLIER: f32 = 20.0;
 const BASE_SQUARE_SIZE: f32 = 32.0;
 const ZOOM_EDITOR_MIN_DIGITS: usize = 3; // Reserve room for common values like 100%.
@@ -62,11 +66,75 @@ const ZOOM_EDITOR_MAX_DIGITS: usize = 4; // MAX_ZOOM is 2000%.
 const ZOOM_EDITOR_APPROX_CHAR_WIDTH: f32 = 8.0; // Approximate width of one small UI digit.
 const ZOOM_EDITOR_HORIZONTAL_PADDING: f32 = 12.0; // Extra room for cursor and editor edge padding.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFilterMode {
+    #[default]
+    Auto,
+    Smooth,
+    Pixelated,
+}
+
+impl ImageFilterMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Smooth,
+            Self::Smooth => Self::Pixelated,
+            Self::Pixelated => Self::Auto,
+        }
+    }
+
+    fn resolve(self, zoom_level: f32) -> ImageFilter {
+        match self {
+            Self::Auto => {
+                if zoom_level >= AUTO_NEAREST_ZOOM_THRESHOLD {
+                    ImageFilter::Nearest
+                } else {
+                    ImageFilter::Linear
+                }
+            }
+            Self::Smooth => ImageFilter::Linear,
+            Self::Pixelated => ImageFilter::Nearest,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Smooth => "Smooth",
+            Self::Pixelated => "Pixelated",
+        }
+    }
+
+    fn tooltip_text(self, zoom_level: f32) -> (&'static str, &'static str) {
+        match self {
+            Self::Auto => match self.resolve(zoom_level) {
+                ImageFilter::Linear => (
+                    "Image Filtering: Auto (Smooth)",
+                    "Click to cycle. Disables filtering above 100% zoom.",
+                ),
+                ImageFilter::Nearest => (
+                    "Image Filtering: Auto (Pixelated)",
+                    "Click to cycle. Disables filtering above 100% zoom.",
+                ),
+            },
+            Self::Smooth => (
+                "Image Filtering: Smooth",
+                "Click to cycle. Linear filtering is always enabled.",
+            ),
+            Self::Pixelated => (
+                "Image Filtering: Pixelated",
+                "Click to cycle. Image filtering is disabled (nearest-neighbor).",
+            ),
+        }
+    }
+}
+
 pub struct ImageView {
     image_item: Entity<ImageItem>,
     project: Entity<Project>,
     focus_handle: FocusHandle,
     zoom_level: f32,
+    filter_mode: ImageFilterMode,
     pan_offset: Point<Pixels>,
     last_mouse_position: Option<Point<Pixels>>,
     container_bounds: Option<Bounds<Pixels>>,
@@ -187,6 +255,7 @@ impl ImageView {
             project,
             focus_handle: cx.focus_handle(),
             zoom_level: 1.0,
+            filter_mode: ImageFilterMode::default(),
             pan_offset: Point::default(),
             last_mouse_position: None,
             container_bounds: None,
@@ -242,11 +311,18 @@ impl ImageView {
 
     fn compute_fit_to_view_zoom(container_bounds: Bounds<Pixels>, image_size: (u32, u32)) -> f32 {
         let (image_width, image_height) = image_size;
+        if image_width == 0 || image_height == 0 {
+            return 1.0;
+        }
         let container_width: f32 = container_bounds.size.width.into();
         let container_height: f32 = container_bounds.size.height.into();
         let scale_x = container_width / image_width as f32;
         let scale_y = container_height / image_height as f32;
-        scale_x.min(scale_y).min(1.0)
+        scale_x.min(scale_y).clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    fn compute_initial_zoom(container_bounds: Bounds<Pixels>, image_size: (u32, u32)) -> f32 {
+        Self::compute_fit_to_view_zoom(container_bounds, image_size).min(1.0)
     }
 
     fn zoom_to_actual_size(
@@ -257,6 +333,16 @@ impl ImageView {
     ) {
         self.zoom_level = 1.0;
         self.pan_offset = Point::default();
+        cx.notify();
+    }
+
+    fn cycle_image_filter(
+        &mut self,
+        _: &CycleImageFilter,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_mode = self.filter_mode.next();
         cx.notify();
     }
 
@@ -428,11 +514,12 @@ impl Element for ImageContentElement {
             .then(|| {
                 image_view
                     .image_size
-                    .map(|image_size| ImageView::compute_fit_to_view_zoom(bounds, image_size))
+                    .map(|image_size| ImageView::compute_initial_zoom(bounds, image_size))
             })
             .flatten();
 
         let zoom_level = initial_zoom_level.unwrap_or(image_view.zoom_level);
+        let image_filter = image_view.filter_mode.resolve(zoom_level);
 
         let pan_offset = image_view.pan_offset;
         let border_color = cx.theme().colors().border;
@@ -511,6 +598,7 @@ impl Element for ImageContentElement {
                     .child({
                         img(image_source)
                             .id(("image-viewer-image", self.image_view.entity_id()))
+                            .image_filter(image_filter)
                             .size_full()
                     }),
             )
@@ -671,6 +759,7 @@ impl Item for ImageView {
         let image_item = self.image_item.clone();
         let project = self.project.clone();
         let zoom_level = self.zoom_level;
+        let filter_mode = self.filter_mode;
         let pan_offset = self.pan_offset;
         let image_size = self.image_size;
         let pending_image = self.pending_image.clone();
@@ -688,6 +777,7 @@ impl Item for ImageView {
                 project,
                 focus_handle: cx.focus_handle(),
                 zoom_level,
+                filter_mode,
                 pan_offset,
                 last_mouse_position: None,
                 container_bounds: None,
@@ -810,6 +900,7 @@ impl Render for ImageView {
             .on_action(cx.listener(Self::reset_zoom))
             .on_action(cx.listener(Self::fit_to_view))
             .on_action(cx.listener(Self::zoom_to_actual_size))
+            .on_action(cx.listener(Self::cycle_image_filter))
             .on_action(cx.listener(Self::reveal_in_file_manager))
             .size_full()
             .relative()
@@ -976,8 +1067,37 @@ impl Render for ImageViewToolbarControls {
             return div().into_any_element();
         };
 
+        let (filter_mode, zoom_level) = {
+            let view = image_view.read(cx);
+            (view.filter_mode, view.zoom_level)
+        };
+        let (filter_tooltip_title, filter_tooltip_meta) = filter_mode.tooltip_text(zoom_level);
+
         h_flex()
             .gap_1()
+            .child(
+                Button::new("image-filter", filter_mode.label())
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip(move |_window, cx| {
+                        Tooltip::with_meta(
+                            filter_tooltip_title,
+                            Some(&CycleImageFilter),
+                            filter_tooltip_meta,
+                            cx,
+                        )
+                    })
+                    .on_click({
+                        let image_view = image_view.downgrade();
+                        move |_, window, cx| {
+                            if let Some(view) = image_view.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.cycle_image_filter(&CycleImageFilter, window, cx);
+                                });
+                            }
+                        }
+                    }),
+            )
             .child(
                 IconButton::new("zoom-out", IconName::Dash)
                     .icon_size(IconSize::Small)
@@ -1606,6 +1726,133 @@ mod tests {
             assert!(!image_is_cached(&original_image, window_cx));
             assert!(!image_is_cached(&reloaded_image, window_cx));
         }
+    }
+
+    #[gpui::test]
+    async fn test_image_filter_modes_and_auto_zoom_threshold(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+
+        let (image_view, cx) = cx
+            .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+
+        cx.run_until_parked();
+        draw_window(cx);
+
+        let rendered_filter = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .painted_polychrome_sprites()
+                    .last()
+                    .map(|sprite| sprite.image_filter)
+            })
+        };
+
+        assert_eq!(
+            cx.read(|cx| image_view.read(cx).filter_mode),
+            ImageFilterMode::Auto
+        );
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
+
+        // Fit to View upscales small images, so Auto switches to nearest-neighbor.
+        image_view.update_in(cx, |view, window, cx| {
+            view.fit_to_view(&FitToView, window, cx);
+        });
+        draw_window(cx);
+        assert!(cx.read(|cx| image_view.read(cx).zoom_level) > 1.0);
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Nearest));
+
+        // Resetting to 100% switches Auto back to linear filtering.
+        image_view.update_in(cx, |view, window, cx| {
+            view.reset_zoom(&ResetZoom, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
+
+        // Zooming in above 100% automatically switches to nearest-neighbor.
+        image_view.update_in(cx, |view, window, cx| {
+            view.zoom_in(&ZoomIn, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Nearest));
+
+        // Zooming back out to 100% switches back to linear filtering.
+        image_view.update_in(cx, |view, window, cx| {
+            view.zoom_out(&ZoomOut, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
+
+        // Explicit Smooth mode keeps linear filtering even when zoomed in.
+        image_view.update_in(cx, |view, window, cx| {
+            view.set_zoom(4.0, None, cx);
+            view.cycle_image_filter(&CycleImageFilter, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(
+            cx.read(|cx| image_view.read(cx).filter_mode),
+            ImageFilterMode::Smooth
+        );
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
+
+        // Explicit Pixelated mode keeps nearest-neighbor filtering even when zoomed out.
+        image_view.update_in(cx, |view, window, cx| {
+            view.set_zoom(0.5, None, cx);
+            view.cycle_image_filter(&CycleImageFilter, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(
+            cx.read(|cx| image_view.read(cx).filter_mode),
+            ImageFilterMode::Pixelated
+        );
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Nearest));
+
+        // Splitting preserves the selected filtering mode.
+        let split_view = image_view
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("image view should support splitting");
+        assert_eq!(
+            cx.read(|cx| split_view.read(cx).filter_mode),
+            ImageFilterMode::Pixelated
+        );
+
+        // Cycling again wraps back to Auto.
+        image_view.update_in(cx, |view, window, cx| {
+            view.cycle_image_filter(&CycleImageFilter, window, cx);
+        });
+        draw_window(cx);
+        assert_eq!(
+            cx.read(|cx| image_view.read(cx).filter_mode),
+            ImageFilterMode::Auto
+        );
+        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
+    }
+
+    #[test]
+    fn test_initial_and_fit_to_view_zoom_for_small_images() {
+        let viewport = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(800.0)));
+
+        // Large images still scale down to fit the viewport.
+        assert_eq!(ImageView::compute_initial_zoom(viewport, (2000, 1000)), 0.5);
+        assert_eq!(
+            ImageView::compute_fit_to_view_zoom(viewport, (2000, 1000)),
+            0.5
+        );
+
+        // Normal images open at 100%, while Fit to View upscales them to fit.
+        assert_eq!(ImageView::compute_initial_zoom(viewport, (400, 200)), 1.0);
+        assert_eq!(
+            ImageView::compute_fit_to_view_zoom(viewport, (400, 200)),
+            2.5
+        );
+
+        // Small images open at 100% and upscale up to MAX_ZOOM on Fit to View.
+        assert_eq!(ImageView::compute_initial_zoom(viewport, (16, 16)), 1.0);
+        assert_eq!(
+            ImageView::compute_fit_to_view_zoom(viewport, (16, 16)),
+            MAX_ZOOM
+        );
     }
 
     fn draw_image_view(image_view: &Entity<ImageView>, cx: &mut VisualTestContext) {

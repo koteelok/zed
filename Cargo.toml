@@ -899,6 +899,28 @@ khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42
 # Includes https://github.com/rust-minidump/minidump-writer/pull/249 to fix crashes on `cmd-q` (https://github.com/zed-industries/zed/issues/57664)
 crash-context = { git = "https://github.com/rust-minidump/minidump-writer", rev = "911b04e09b79b736cc15cbe712e83e2d3f348bb9" }
 
+# Use custom GPUI fork with ImageFilter::Nearest support (keeps rebase clean against upstream).
+[patch."https://github.com/zed-industries/gpui"]
+bench_metrics = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+derive_refineable = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_apple = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_d3d11 = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_ios = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_linux = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_macos = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_macros = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_platform = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_shared_string = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_util = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_web = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_wgpu = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+gpui_windows = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+http_client = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+refineable = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+scheduler = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+sum_tree = { git = "https://github.com/koteelok/gpui", rev = "bfd20c324b61db704b3891b1cfd052186ab256be" }
+
 [profile.dev]
 split-debuginfo = "unpacked"
 incremental = true
