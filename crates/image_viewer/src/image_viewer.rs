@@ -321,10 +321,6 @@ impl ImageView {
         scale_x.min(scale_y).clamp(MIN_ZOOM, MAX_ZOOM)
     }
 
-    fn compute_initial_zoom(container_bounds: Bounds<Pixels>, image_size: (u32, u32)) -> f32 {
-        Self::compute_fit_to_view_zoom(container_bounds, image_size).min(1.0)
-    }
-
     fn zoom_to_actual_size(
         &mut self,
         _: &ZoomToActualSize,
@@ -514,7 +510,7 @@ impl Element for ImageContentElement {
             .then(|| {
                 image_view
                     .image_size
-                    .map(|image_size| ImageView::compute_initial_zoom(bounds, image_size))
+                    .map(|image_size| ImageView::compute_fit_to_view_zoom(bounds, image_size))
             })
             .flatten();
 
@@ -1752,13 +1748,7 @@ mod tests {
             cx.read(|cx| image_view.read(cx).filter_mode),
             ImageFilterMode::Auto
         );
-        assert_eq!(rendered_filter(cx), Some(ImageFilter::Linear));
-
-        // Fit to View upscales small images, so Auto switches to nearest-neighbor.
-        image_view.update_in(cx, |view, window, cx| {
-            view.fit_to_view(&FitToView, window, cx);
-        });
-        draw_window(cx);
+        // The 1x1 test image scales up to fit the viewport on open, so Auto uses Nearest.
         assert!(cx.read(|cx| image_view.read(cx).zoom_level) > 1.0);
         assert_eq!(rendered_filter(cx), Some(ImageFilter::Nearest));
 
@@ -1830,25 +1820,22 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_and_fit_to_view_zoom_for_small_images() {
+    fn test_fit_to_view_zoom_scales_small_and_large_images() {
         let viewport = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(800.0)));
 
-        // Large images still scale down to fit the viewport.
-        assert_eq!(ImageView::compute_initial_zoom(viewport, (2000, 1000)), 0.5);
+        // Large images scale down to fit the viewport.
         assert_eq!(
             ImageView::compute_fit_to_view_zoom(viewport, (2000, 1000)),
             0.5
         );
 
-        // Normal images open at 100%, while Fit to View upscales them to fit.
-        assert_eq!(ImageView::compute_initial_zoom(viewport, (400, 200)), 1.0);
+        // Smaller images scale up to fit the viewport.
         assert_eq!(
             ImageView::compute_fit_to_view_zoom(viewport, (400, 200)),
             2.5
         );
 
-        // Small images open at 100% and upscale up to MAX_ZOOM on Fit to View.
-        assert_eq!(ImageView::compute_initial_zoom(viewport, (16, 16)), 1.0);
+        // Tiny images scale up clamped to MAX_ZOOM.
         assert_eq!(
             ImageView::compute_fit_to_view_zoom(viewport, (16, 16)),
             MAX_ZOOM
