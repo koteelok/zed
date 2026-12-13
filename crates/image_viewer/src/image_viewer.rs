@@ -1,7 +1,10 @@
 mod image_info;
 mod image_viewer_settings;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Context as _;
 use editor::{
@@ -13,9 +16,9 @@ use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Font, GlobalElementId, ImageFilter, ImageSource, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
-    img, point, px, size,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, PromptLevel, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions,
+    checkerboard, div, img, point, px, size,
 };
 use language::File as _;
 use persistence::ImageViewerDb;
@@ -50,7 +53,9 @@ actions!(
         /// Zoom to actual size (100%).
         ZoomToActualSize,
         /// Cycle the image filtering mode (Auto, Smooth, Pixelated).
-        CycleImageFilter
+        CycleImageFilter,
+        /// Open the image in Aseprite.
+        OpenInAseprite
     ]
 );
 
@@ -352,6 +357,51 @@ impl ImageView {
             self.project
                 .update(cx, |project, cx| project.reveal_path(&path, cx));
         }
+    }
+
+    fn open_in_aseprite(
+        &mut self,
+        _: &OpenInAseprite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.image_item.read(cx).abs_path(cx) else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let aseprite = find_aseprite_binary();
+            let mut command = util::command::new_command(&aseprite);
+            command
+                .arg(&path)
+                .stdin(util::command::Stdio::null())
+                .stdout(util::command::Stdio::null())
+                .stderr(util::command::Stdio::null())
+                .kill_on_drop(false);
+            command.spawn().with_context(|| {
+                format!(
+                    "Could not launch Aseprite ({}) for {}",
+                    aseprite.display(),
+                    path.display()
+                )
+            })
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(err) = task.await {
+                log::error!("{err:#}");
+                let detail = format!("{err:#}");
+                cx.update(|window, cx| {
+                    let _ = window.prompt(
+                        PromptLevel::Critical,
+                        "Failed to open in Aseprite",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                })
+                .log_err();
+            }
+        })
+        .detach();
     }
 
     fn set_zoom(
@@ -897,6 +947,7 @@ impl Render for ImageView {
             .on_action(cx.listener(Self::fit_to_view))
             .on_action(cx.listener(Self::zoom_to_actual_size))
             .on_action(cx.listener(Self::cycle_image_filter))
+            .on_action(cx.listener(Self::open_in_aseprite))
             .on_action(cx.listener(Self::reveal_in_file_manager))
             .size_full()
             .relative()
@@ -1063,14 +1114,39 @@ impl Render for ImageViewToolbarControls {
             return div().into_any_element();
         };
 
-        let (filter_mode, zoom_level) = {
+        let (filter_mode, zoom_level, has_local_path) = {
             let view = image_view.read(cx);
-            (view.filter_mode, view.zoom_level)
+            (
+                view.filter_mode,
+                view.zoom_level,
+                view.image_item.read(cx).abs_path(cx).is_some(),
+            )
         };
         let (filter_tooltip_title, filter_tooltip_meta) = filter_mode.tooltip_text(zoom_level);
 
         h_flex()
             .gap_1()
+            .when(has_local_path, |this| {
+                this.child(
+                    Button::new("open-in-aseprite", "Open in Aseprite")
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
+                        .tooltip(|_window, cx| {
+                            Tooltip::for_action("Open in Aseprite", &OpenInAseprite, cx)
+                        })
+                        .on_click({
+                            let image_view = image_view.downgrade();
+                            move |_, window, cx| {
+                                if let Some(view) = image_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.open_in_aseprite(&OpenInAseprite, window, cx);
+                                    });
+                                }
+                            }
+                        }),
+                )
+            })
             .child(
                 Button::new("image-filter", filter_mode.label())
                     .label_size(LabelSize::Small)
@@ -1235,6 +1311,89 @@ impl ToolbarItemView for ImageViewToolbarControls {
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<ImageView>(cx);
     workspace::register_serializable_item::<ImageView>(cx);
+}
+
+fn find_aseprite_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("ASEPRITE_PATH").map(PathBuf::from)
+        && path.is_file()
+    {
+        return path;
+    }
+
+    let binary_name = if cfg!(target_os = "windows") {
+        "aseprite.exe"
+    } else {
+        "aseprite"
+    };
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path_var) {
+            let candidate = directory.join(binary_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_binary = PathBuf::from("/Applications/Aseprite.app/Contents/MacOS/aseprite");
+        if app_binary.is_file() {
+            return app_binary;
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let steam_roots = [
+            home.join(".local/share/Steam"),
+            home.join(".steam/steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+            home.join("Library/Application Support/Steam"),
+        ];
+
+        for steam_root in &steam_roots {
+            if let Some(found) = find_aseprite_in_steam_library(steam_root) {
+                return found;
+            }
+            let vdf_path = steam_root.join("steamapps/libraryfolders.vdf");
+            if let Ok(contents) = std::fs::read_to_string(&vdf_path) {
+                for library_path in parse_steam_library_paths(&contents) {
+                    if let Some(found) = find_aseprite_in_steam_library(&library_path) {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+
+    PathBuf::from(binary_name)
+}
+
+fn find_aseprite_in_steam_library(library_root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        library_root.join("steamapps/common/Aseprite/aseprite"),
+        library_root.join("steamapps/common/Aseprite/aseprite.exe"),
+        library_root.join("steamapps/common/Aseprite/Aseprite.app/Contents/MacOS/aseprite"),
+    ];
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn parse_steam_library_paths(vdf_contents: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in vdf_contents.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"path\"") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let unescaped = inner.replace("\\\\", "\\");
+            if !unescaped.is_empty() {
+                paths.push(PathBuf::from(unescaped));
+            }
+        }
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -1839,6 +1998,30 @@ mod tests {
         assert_eq!(
             ImageView::compute_fit_to_view_zoom(viewport, (16, 16)),
             MAX_ZOOM
+        );
+    }
+
+    #[test]
+    fn test_parse_steam_library_paths() {
+        let vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"/home/user/.local/share/Steam"
+	}
+	"1"
+	{
+		"path"		"/run/media/user/shared_ssd/SteamLibrary"
+	}
+}
+"#;
+        assert_eq!(
+            parse_steam_library_paths(vdf),
+            vec![
+                PathBuf::from("/home/user/.local/share/Steam"),
+                PathBuf::from("/run/media/user/shared_ssd/SteamLibrary"),
+            ]
         );
     }
 
