@@ -1166,6 +1166,7 @@ impl ProjectPanel {
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let is_aseprite_image = !is_dir && image_viewer::is_aseprite_supported_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -1215,6 +1216,12 @@ impl ProjectPanel {
                             })
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+                            })
+                            .when(is_local && is_aseprite_image, |menu| {
+                                menu.action(
+                                    "Open in Aseprite",
+                                    Box::new(image_viewer::OpenInAseprite),
+                                )
                             })
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
@@ -4205,6 +4212,18 @@ impl ProjectPanel {
         if let Some((worktree, entry)) = self.selected_entry(cx) {
             let abs_path = worktree.absolutize(&entry.path);
             cx.open_with_system(&abs_path);
+        }
+    }
+
+    fn open_in_aseprite(
+        &mut self,
+        _: &image_viewer::OpenInAseprite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((worktree, entry)) = self.selected_entry(cx) {
+            let abs_path = worktree.absolutize(&entry.path);
+            image_viewer::open_path_in_aseprite(abs_path, window, cx);
         }
     }
 
@@ -7770,6 +7789,7 @@ impl Render for ProjectPanel {
                     |el| {
                         el.on_action(cx.listener(Self::reveal_in_finder))
                             .on_action(cx.listener(Self::open_system))
+                            .on_action(cx.listener(Self::open_in_aseprite))
                             .on_action(cx.listener(Self::open_in_terminal))
                     },
                 )

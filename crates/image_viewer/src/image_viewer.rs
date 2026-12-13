@@ -13,12 +13,12 @@ use editor::{
 };
 use file_icons::FileIcons;
 use gpui::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, ImageFilter, ImageSource, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, PromptLevel, Render, RenderImage,
-    ScrollDelta, ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions,
-    checkerboard, div, img, point, px, size,
+    AnyElement, App, Bounds, Context, DismissEvent, DispatchPhase, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, ImageFilter, ImageSource,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, PromptLevel, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window,
+    actions, anchored, checkerboard, deferred, div, img, point, px, size,
 };
 use language::File as _;
 use persistence::ImageViewerDb;
@@ -27,7 +27,7 @@ use project::{
 };
 use settings::Settings;
 use theme_settings::ThemeSettings;
-use ui::{Tooltip, prelude::*};
+use ui::{ContextMenu, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
     ItemId, ItemSettings, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
@@ -146,6 +146,7 @@ pub struct ImageView {
     image_size: Option<(u32, u32)>,
     pending_image: Option<Arc<gpui::Image>>,
     displayed_image: Option<DisplayedImage>,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
 }
 
 #[derive(Clone)]
@@ -267,6 +268,7 @@ impl ImageView {
             image_size,
             pending_image: Some(pending_image),
             displayed_image: None,
+            context_menu: None,
         }
     }
 
@@ -365,43 +367,42 @@ impl ImageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.image_item.read(cx).abs_path(cx) else {
-            return;
-        };
-        let task = cx.background_spawn(async move {
-            let aseprite = find_aseprite_binary();
-            let mut command = util::command::new_command(&aseprite);
-            command
-                .arg(&path)
-                .stdin(util::command::Stdio::null())
-                .stdout(util::command::Stdio::null())
-                .stderr(util::command::Stdio::null())
-                .kill_on_drop(false);
-            command.spawn().with_context(|| {
-                format!(
-                    "Could not launch Aseprite ({}) for {}",
-                    aseprite.display(),
-                    path.display()
-                )
-            })
-        });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Err(err) = task.await {
-                log::error!("{err:#}");
-                let detail = format!("{err:#}");
-                cx.update(|window, cx| {
-                    let _ = window.prompt(
-                        PromptLevel::Critical,
-                        "Failed to open in Aseprite",
-                        Some(&detail),
-                        &["OK"],
-                        cx,
-                    );
+        if let Some(path) = self.image_item.read(cx).abs_path(cx) {
+            open_path_in_aseprite(path, window, cx);
+        }
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_local_path = self.image_item.read(cx).abs_path(cx).is_some();
+        let is_remote = self.project.read(cx).is_remote();
+        let focus_handle = self.focus_handle.clone();
+        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(focus_handle)
+                .when(has_local_path, |menu| {
+                    menu.action("Open in Aseprite", Box::new(OpenInAseprite))
+                        .action(
+                            ui::utils::reveal_in_file_manager_label(is_remote),
+                            Box::new(RevealInFileManager),
+                        )
+                        .separator()
                 })
-                .log_err();
-            }
-        })
-        .detach();
+                .action("Fit to View", Box::new(FitToView))
+                .action("Reset Zoom", Box::new(ResetZoom))
+                .action("Cycle Image Filter", Box::new(CycleImageFilter))
+        });
+
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&context_menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu.take();
+            cx.notify();
+        });
+        self.context_menu = Some((context_menu, event.position, subscription));
+        cx.notify();
     }
 
     fn set_zoom(
@@ -830,6 +831,7 @@ impl Item for ImageView {
                 image_size,
                 pending_image,
                 displayed_image,
+                context_menu: None,
             }
         })))
     }
@@ -966,6 +968,7 @@ impl Render for ImageView {
                     .on_pinch(cx.listener(Self::handle_pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::deploy_context_menu))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
                     .on_mouse_move(cx.listener(Self::handle_mouse_move))
@@ -973,6 +976,15 @@ impl Render for ImageView {
 
                 container
             })
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.clone()),
+                )
+                .with_priority(3)
+            }))
     }
 }
 
@@ -1311,6 +1323,70 @@ impl ToolbarItemView for ImageViewToolbarControls {
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<ImageView>(cx);
     workspace::register_serializable_item::<ImageView>(cx);
+}
+
+pub fn is_aseprite_supported_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "ase"
+                    | "aseprite"
+                    | "png"
+                    | "gif"
+                    | "bmp"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "ico"
+                    | "tga"
+                    | "pcx"
+                    | "qoi"
+                    | "fli"
+                    | "flc"
+                    | "pcc"
+                    | "svg"
+            )
+        })
+}
+
+pub fn open_path_in_aseprite(path: PathBuf, window: &mut Window, cx: &mut App) {
+    let task = cx.background_spawn(async move {
+        let aseprite = find_aseprite_binary();
+        let mut command = util::command::new_command(&aseprite);
+        command
+            .arg(&path)
+            .stdin(util::command::Stdio::null())
+            .stdout(util::command::Stdio::null())
+            .stderr(util::command::Stdio::null())
+            .kill_on_drop(false);
+        command.spawn().with_context(|| {
+            format!(
+                "Could not launch Aseprite ({}) for {}",
+                aseprite.display(),
+                path.display()
+            )
+        })
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(err) = task.await {
+                log::error!("{err:#}");
+                let detail = format!("{err:#}");
+                cx.update(|window, cx| {
+                    let _ = window.prompt(
+                        PromptLevel::Critical,
+                        "Failed to open in Aseprite",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                })
+                .log_err();
+            }
+        })
+        .detach();
 }
 
 fn find_aseprite_binary() -> PathBuf {

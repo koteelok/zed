@@ -14578,6 +14578,7 @@ dependencies = [
  "git_ui",
  "git_ui_core",
  "gpui",
+ "image_viewer",
  "itertools 0.14.0",
  "language",
  "log",
